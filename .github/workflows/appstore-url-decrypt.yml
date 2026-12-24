@@ -15,7 +15,7 @@ jobs:
   decrypt:
     # Apple Silicon macOS runner; authorization must be exported on a Mac
     # signed into the Apple ID that owns the app.
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - name: Validate App Store URL and resolve bundle ID
