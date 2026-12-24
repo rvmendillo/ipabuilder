@@ -1,0 +1,108 @@
+name: App Store URL to decrypted IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_store_url:
+        description: Full App Store URL (for example https://apps.apple.com/us/app/name/id123456789)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  decrypt:
+    # Apple Silicon macOS runner; authorization must be exported on a Mac
+    # signed into the Apple ID that owns the app.
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Validate App Store URL and resolve bundle ID
+        id: app
+        shell: bash
+        env:
+          APP_STORE_URL: ${{ inputs.app_store_url }}
+        run: |
+          set -euo pipefail
+          APP_ID="$(python3 -c 'import re,sys; m=re.search(r"/id([0-9]+)",sys.argv[1]); print(m.group(1) if m else "")' "$APP_STORE_URL")"
+          if [[ -z "$APP_ID" ]]; then
+            echo "Input must be a valid App Store URL containing /id followed by digits." >&2
+            exit 1
+          fi
+          LOOKUP="$(curl --fail --silent --show-error "https://itunes.apple.com/lookup?id=$APP_ID")"
+          BUNDLE_ID="$(echo "$LOOKUP" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("results",[]); print(r[0].get("bundleId","") if r else "")')"
+          APP_NAME="$(echo "$LOOKUP" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("results",[]); print(r[0].get("trackName","Unknown app") if r else "Unknown app")')"
+          if [[ -z "$BUNDLE_ID" ]]; then
+            echo "Could not resolve this App Store ID. It may be unavailable in the default storefront." >&2
+            exit 1
+          fi
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved $APP_NAME ($BUNDLE_ID)"
+
+      - name: Check runner architecture
+        run: |
+          set -euo pipefail
+          echo "Runner: $(uname -m)"
+          if [[ "$(uname -m)" != "arm64" ]]; then
+            echo "This job requires an Apple Silicon runner for the ipsw release build." >&2
+            exit 1
+          fi
+
+      - name: Install ipsw
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw
+          ipsw version
+
+      - name: Restore FairPlay authorization
+        env:
+          AUTHORIZATION_FPAUTH_BASE64: ${{ secrets.AUTHORIZATION_FPAUTH_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$AUTHORIZATION_FPAUTH_BASE64" ]]; then
+            echo "Missing AUTHORIZATION_FPAUTH_BASE64 repository secret." >&2
+            exit 1
+          fi
+          AUTH_DIR="$HOME/.config/ipsw/fairplay"
+          mkdir -p "$AUTH_DIR"
+          chmod 700 "$AUTH_DIR"
+          printf '%s' "$AUTHORIZATION_FPAUTH_BASE64" | base64 --decode > "$AUTH_DIR/authorization.fpauth"
+          chmod 600 "$AUTH_DIR/authorization.fpauth"
+
+      - name: Sign in to App Store downloader
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_ID" || -z "$APPLE_PASSWORD" ]]; then
+            echo "Missing APPLE_ID or APPLE_PASSWORD repository secrets." >&2
+            exit 1
+          fi
+          printf '%s' "$APPLE_PASSWORD" | ipsw download ipa signin --username "$APPLE_ID" --password-stdin
+
+      - name: Download and decrypt
+        env:
+          BUNDLE_ID: ${{ steps.app.outputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ipa-output"
+          ipsw download ipa --decrypt --output "$RUNNER_TEMP/ipa-output" "$BUNDLE_ID"
+          find "$RUNNER_TEMP/ipa-output" -maxdepth 1 -type f -name '*.decrypted.ipa' -print -quit | grep -q .
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$RUNNER_TEMP/ipa-output"/*.decrypted.ipa "$GITHUB_WORKSPACE/output/"
+
+      - name: Upload decrypted IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: decrypted-ipa
+          path: output/*.decrypted.ipa
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Clean temporary authorization and app data
+        if: always()
+        run: |
+          rm -rf "$HOME/.config/ipsw/fairplay" "$RUNNER_TEMP/ipa-output" "$GITHUB_WORKSPACE/output"
